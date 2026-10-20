@@ -5,6 +5,7 @@ with two-way reconciliation, zero-duplicate guarantee, and manual row protection
 """
 
 import argparse
+import math
 import json
 import os
 import re
@@ -468,81 +469,136 @@ def get_ticktick_tasks(
     return tasks
 
 
-LOG_CANONICAL_FORMULAS = {
-    "D1": '={"Ставка (₽/ч)"; MAP(A2:A; G2:G; LAMBDA(a; g; IF(a=""; ""; IF(g=""; ""; IFERROR(VLOOKUP(g; \'Справочник\'!$A$2:$D; 3; FALSE); 0)))))}',
-    "E1": '={"Сумма (₽)"; MAP(A2:A; C2:C; D2:D; LAMBDA(a; c; d; IF(a=""; ""; IFERROR(ROUND(c * d; 2); 0))))}',
-    "F1": '={"Дата (норм.)"; MAP(A2:A; LAMBDA(a; IF(a=""; ""; IF(ISNUMBER(a); INT(a); IFERROR(INT(DATEVALUE(a)); IFERROR(DATE(VALUE(REGEXEXTRACT(TO_TEXT(a); "(20\\d\\d)")); MATCH(LOWER(REGEXEXTRACT(TO_TEXT(a); "^[A-Za-z]+")); {"january";"february";"march";"april";"may";"june";"july";"august";"september";"october";"november";"december"}; 0); VALUE(REGEXEXTRACT(TO_TEXT(a); "[A-Za-z]+\\s+(\\d{1,2})"))); ""))))))}',
-    "G1": '={"Ученик (норм.)"; LET(\n  raw_names; FILTER(\'Справочник\'!$A$2:$A; \'Справочник\'!$A$2:$A<>""; NOT(REGEXMATCH(\'Справочник\'!$A$2:$A; "(?i)ИТОГО")));\n  sorted_names; SORT(raw_names; LEN(raw_names); FALSE);\n  MAP(B2:B; LAMBDA(b;\n    IF(b=""; "";\n      LET(\n        matched; REDUCE(""; sorted_names; LAMBDA(acc; name;\n          IF(acc<>""; acc; IF(ISNUMBER(SEARCH(name; b)); name; ""))\n        ));\n        IF(matched<>""; matched; TRIM(b))\n      )\n    )\n  ))\n)}',
-}
+from src.workbook import (
+    LOG_FORMULAS as LOG_CANONICAL_FORMULAS, canonical_formulas, control_rows,
+    repair_requests, reference_rates, validate_log, valid_number,
+)
 
 
-def ensure_log_integrity(
-    ws_log: gspread.Worksheet,
-    sh: gspread.Spreadsheet,
-    sheet_id: int,
-    total_rows: Optional[int] = None
-) -> Tuple[List[str], List[str]]:
-    """
-    Ensures the integrity of array formulas in 'Лог' columns D, E, F, G:
-    1. Detects and clears any user-entered stray cells/spaces in D2:G that cause
-       array formula spill collisions (#REF! errors).
-    2. Verifies and restores header formulas D1, E1, F1, G1 if missing, corrupt,
-       or showing #REF!.
-    Returns (repaired_headers, cleared_cells).
-    """
-    repaired_headers: List[str] = []
-    cleared_cells: List[str] = []
+def ensure_accounting_workbook(sh, cfg):
+    """Restore owned formula anchors, without clearing generated spill values."""
+    formulas = canonical_formulas()
+    # Respect configurable tab names used by existing installations.
+    if (cfg.log_worksheet, cfg.reference_worksheet, cfg.dashboard_worksheet) != ("Лог", "Справочник", "Дашборд"):
+        raise ValueError("Проверки учёта требуют листы Лог, Справочник и Дашборд.")
+    meta = call_with_retry(lambda: sh.fetch_sheet_metadata())
+    by_name = {s['properties']['title']: s for s in meta['sheets']}
+    missing = set(formulas)-set(by_name)
+    if missing:
+        raise ValueError(f"Нет обязательных листов: {sorted(missing)}")
+    raw = call_with_retry(lambda: sh.fetch_sheet_metadata(params={
+        'includeGridData': True,
+        'ranges': ["'Лог'!D1:I1", "'Справочник'!A1:M4", "'Дашборд'!A1:N16", "'Календарная сетка'!B2:D4"] + ([f"'Контроль'!A1:C{len(control_rows())}"] if 'Контроль' in by_name else [])
+    }))
+    entered = {}
+    has_formula_errors = False
+    for sheet in raw['sheets']:
+        cells = {}
+        for grid in sheet.get('data', []):
+            for r, row in enumerate(grid.get('rowData', []), grid.get('startRow', 0)+1):
+                for c, cell in enumerate(row.get('values', []), grid.get('startColumn', 0)+1):
+                    has_formula_errors = has_formula_errors or bool(cell.get('effectiveValue', {}).get('errorValue'))
+                    val = cell.get('userEnteredValue', {})
+                    cells[f'{col_to_letter(c)}{r}'] = val.get('formulaValue', val.get('stringValue', val.get('numberValue', '')))
+        entered[sheet['properties']['title']] = cells
+    targets = {**formulas, 'Контроль': {f'{col_to_letter(j+1)}{i+1}': value for i,row in enumerate(control_rows()) for j,value in enumerate(row)}}
+    # Only compare cells included in the reads, plus key formula anchors.
+    anchors = {'Лог': list(targets['Лог']), 'Справочник': ['D1','F1','G1','L1','L2','M2','L3','M3','L4','M4'],
+               'Дашборд': list(targets['Дашборд']), 'Календарная сетка': ['B2','B4','C4','D3'],
+               'Контроль': list(targets['Контроль'])}
+    needs_repair = has_formula_errors or any(entered.get(name, {}).get(cell, '') != targets[name][cell]
+                       for name,cells in anchors.items() for cell in cells)
+    log = sh.worksheet(cfg.log_worksheet)
+    ref = sh.worksheet(cfg.reference_worksheet)
+    log_values = call_with_retry(lambda: log.get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    refs = call_with_retry(lambda: ref.get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    reference_rates(refs)
+    needs_repair = needs_repair or any(row and row[0] and (len(row)<9 or row[8] in ('',None)) for row in log_values[1:])
+    student_count = len(reference_rates(refs)) + len(log_values) + 10
+    needs_repair = needs_repair or by_name['Календарная сетка']['properties']['gridProperties']['columnCount'] < student_count or by_name['Дашборд']['properties']['gridProperties']['rowCount'] < student_count
+    if needs_repair:
+        requests = repair_requests(meta['sheets'], log_values, refs)
+        call_with_retry(lambda: sh.batch_update({'requests': requests}))
+        LOGGER.warning("Восстановлены формулы и структура учётной таблицы.")
 
-    # 1. Check for stray hardcoded entries in D2:G across the entire column range
-    grid = call_with_retry(
-        lambda: ws_log.get("D2:G", value_render_option="FORMULA")
-    )
-    col_names = ["D", "E", "F", "G"]
-    stray_ranges = []
-    for r_idx, row in enumerate(grid, start=2):
-        for c_idx, val in enumerate(row):
-            if c_idx < len(col_names) and val is not None and val != "":
-                stray_ranges.append(f"{col_names[c_idx]}{r_idx}")
 
-    if stray_ranges:
-        call_with_retry(lambda: ws_log.batch_clear(stray_ranges))
-        cleared_cells = stray_ranges
-        LOGGER.warning(f"Очищены блокирующие ячейки в столбцах формул листа '{ws_log.title}': {stray_ranges}")
-
-    # 2. Check header cells D1..G1 formulas and formatted values
-    header_formulas = call_with_retry(
-        lambda: ws_log.get("D1:G1", value_render_option="FORMULA")
-    )
-    current_formulas = header_formulas[0] if header_formulas else []
-
-    header_formatted = call_with_retry(
-        lambda: ws_log.get("D1:G1", value_render_option="FORMATTED_VALUE")
-    )
-    current_formatted = header_formatted[0] if header_formatted else []
-
-    updates = []
-    for idx, col in enumerate(col_names):
-        cell_ref = f"{col}1"
-        form_val = current_formulas[idx] if idx < len(current_formulas) else ""
-        fmt_val = (current_formatted[idx] if idx < len(current_formatted) else "").strip()
-
-        canonical = LOG_CANONICAL_FORMULAS[cell_ref]
-        needs_repair = False
-
-        if not form_val or not str(form_val).startswith("={"):
-            needs_repair = True
-        elif fmt_val.startswith("#") and fmt_val.endswith("!"):
-            needs_repair = True
-
-        if needs_repair:
-            updates.append({"range": cell_ref, "values": [[canonical]]})
-            repaired_headers.append(cell_ref)
-
+def ensure_log_integrity(ws_log, sh, sheet_id, total_rows=None):
+    """Inspect true entered values, never mistake generated spill results for input."""
+    title = ws_log.title.replace("'", "''")
+    raw = call_with_retry(lambda: sh.fetch_sheet_metadata(params={
+        'includeGridData': True, 'ranges': [f"'{title}'!D2:G{ws_log.row_count}"]
+    }))
+    stray = []
+    for sheet in raw.get('sheets', []):
+        for grid in sheet.get('data', []):
+            for r,row_data in enumerate(grid.get('rowData', []), grid.get('startRow', 1)+1):
+                for c,cell in enumerate(row_data.get('values', []), grid.get('startColumn', 3)+1):
+                    if cell.get('userEnteredValue'):
+                        stray.append(f'{col_to_letter(c)}{r}')
+    if stray:
+        call_with_retry(lambda: ws_log.batch_clear(stray))
+    current = ws_log.get('D1:G1', value_render_option='FORMULA')
+    row = current[0] if current else []
+    updates = [{'range': cell, 'values': [[formula]]}
+               for i,(cell,formula) in enumerate(LOG_CANONICAL_FORMULAS.items())
+               if i >= len(row) or row[i] != formula]
     if updates:
-        call_with_retry(lambda: ws_log.batch_update(updates, value_input_option="USER_ENTERED"))
-        LOGGER.info(f"Восстановлены формулы в заголовках листа '{ws_log.title}': {repaired_headers}")
+        call_with_retry(lambda: ws_log.batch_update(updates, value_input_option='USER_ENTERED'))
+    return [u['range'] for u in updates], stray
 
-    return repaired_headers, cleared_cells
+
+def audit_accounting(sh, cfg):
+    """Independent arithmetic checks: no reliance on the control sheet alone."""
+    log = call_with_retry(lambda: sh.worksheet(cfg.log_worksheet).get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    ref = call_with_retry(lambda: sh.worksheet(cfg.reference_worksheet).get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    rates = reference_rates(ref)
+    errors = validate_log(log, rates)
+    if errors:
+        return errors
+    dash = call_with_retry(lambda: sh.worksheet(cfg.dashboard_worksheet).get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    cal = call_with_retry(lambda: sh.worksheet('Календарная сетка').get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    def cell(grid, r, c, default=0):
+        return grid[r][c] if r<len(grid) and c<len(grid[r]) and grid[r][c] not in ('',None) else default
+    year, month = cell(dash,2,3), cell(dash,2,5)
+    first = datetime_to_serial(datetime(int(year),int(month),1))
+    next_month = datetime(int(year)+(int(month)==12), int(month)%12+1, 1)
+    last = datetime_to_serial(next_month)
+    rows = [r for r in log[1:] if r and valid_number(r[0]) and first<=r[0]<last]
+    hours = sum(r[2] for r in rows if len(r)>2 and valid_number(r[2]))
+    revenue = sum(r[4] for r in rows if len(r)>4 and valid_number(r[4]))
+    count = sum(1 for r in rows if len(r)>2 and valid_number(r[2]) and r[2]>0)
+    for label, actual, expected in [('Дашборд, выручка',cell(dash,5,1),revenue), ('Дашборд, часы',cell(dash,5,5),hours), ('Дашборд, уроки',cell(dash,5,7),count)]:
+        if not valid_number(actual) or abs(actual-expected)>.005:
+            errors.append(f'{label}: {actual}, ожидалось {expected}')
+    detail = {r[1]: r for r in dash[10:] if len(r)>1 and r[1] and r[1]!='ИТОГО'}
+    for name in {r[6] for r in rows}:
+        expected_rows = [r for r in rows if r[6]==name]
+        actual = detail.get(name, [])
+        expected = [(4,len(expected_rows)), (5,sum(r[2] for r in expected_rows)), (7,sum(r[4] for r in expected_rows))]
+        for c,value in expected:
+            if c>=len(actual) or not valid_number(actual[c]) or abs(actual[c]-value)>.005:
+                errors.append(f'Сводка ученика {name}: неверное число уроков, часов или выручка')
+                break
+    if cell(cal,1,1) != first:
+        errors.append('Период сетки не соответствует дашборду')
+    names = cal[2][3:] if len(cal)>2 else []
+    for c,name in enumerate(names,3):
+        total = name == 'Итого за день / месяц'
+        if not name:
+            continue
+        for day in range(31):
+            expected = sum(r[2] for r in rows if len(r)>6 and valid_number(r[2]) and math.floor(r[0])==first+day and (total or r[6]==name))
+            actual = cell(cal,3+day,c)
+            if not valid_number(actual) or abs(actual-expected)>.005:
+                errors.append(f'Сетка {col_to_letter(c+1)}{day+4}: {actual}, ожидалось {expected}')
+        for r_idx, col, expected in [(34,2,sum(r[2] for r in rows if valid_number(r[2]) and (total or r[6]==name))), (36,4,sum(r[4] for r in rows if valid_number(r[4]) and (total or r[6]==name)))]:
+            actual=cell(cal,r_idx,c)
+            if not valid_number(actual) or abs(actual-expected)>.005:
+                errors.append(f'Сетка {col_to_letter(c+1)}{r_idx+1}: неверный итог')
+    control = call_with_retry(lambda: sh.worksheet('Контроль').get_all_values(value_render_option='UNFORMATTED_VALUE'))
+    if cell(control,1,1,'') != 'ОК':
+        errors.append('Лист Контроль: есть нарушения согласованности')
+    return errors
 
 
 def sync_google_sheets(
@@ -567,6 +623,15 @@ def sync_google_sheets(
     if not sh:
         gc = get_google_sheets_client(cfg.credentials_path)
         sh = call_with_retry(lambda: gc.open_by_key(cfg.spreadsheet_id))
+    ref_values = call_with_retry(lambda: sh.worksheet(cfg.reference_worksheet).get_all_values(value_render_option="UNFORMATTED_VALUE"))
+    rates = reference_rates(ref_values)
+    for task in tasks:
+        if task['student'] not in rates:
+            raise ValueError(f"Ученик отсутствует в справочнике: {task['student']}. Синхронизация остановлена до записи.")
+        if not valid_number(task['duration']) or task['duration'] <= 0:
+            raise ValueError(f"Неверная длительность задачи: {task['id']}")
+    if worksheet_name == cfg.log_worksheet:
+        ensure_accounting_workbook(sh, cfg)
     ws_log = call_with_retry(lambda: sh.worksheet(worksheet_name))
 
     meta = call_with_retry(lambda: sh.fetch_sheet_metadata())
@@ -577,8 +642,8 @@ def sync_google_sheets(
     current_grid_cols = grid_props.get("columnCount", 0)
 
     # Ensure at least 8 columns exist for Task ID
-    if current_grid_cols < 8:
-        needed_cols = 8 - current_grid_cols
+    if current_grid_cols < 9:
+        needed_cols = 9 - current_grid_cols
         call_with_retry(lambda: sh.batch_update(
             {
                 "requests": [
@@ -763,6 +828,9 @@ def sync_google_sheets(
             LOGGER.info(
                 f"[ПЕРЕНОС] Обновлено занятие: {t['student']}, новая дата: {new_date_str} ({t['duration']} ч) | ID: {t['id']}"
             )
+        for u in to_update:
+            if u['old_student'] != u['task']['student']:
+                update_data.append({'range': f"I{u['row_num']}", 'values': [[rates[u['task']['student']]]]})
         call_with_retry(lambda: ws_log.batch_update(update_data, value_input_option="USER_ENTERED"))
 
     # 2. Apply deletions in descending order of row index
@@ -818,10 +886,12 @@ def sync_google_sheets(
         for t in new_tasks:
             serial_dt = datetime_to_serial(t["datetime"])
             rows_abc.append([serial_dt, t["student"], t["duration"]])
-            rows_h.append([t["id"]])
+            rows_h.append([t["id"], rates[t["student"]]])
 
-        call_with_retry(lambda: ws_log.update(range_name=f"A{start_row}:C{end_row}", values=rows_abc))
-        call_with_retry(lambda: ws_log.update(range_name=f"H{start_row}:H{end_row}", values=rows_h))
+        call_with_retry(lambda: ws_log.batch_update([
+            {"range": f"A{start_row}:C{end_row}", "values": rows_abc},
+            {"range": f"H{start_row}:I{end_row}", "values": rows_h},
+        ], value_input_option="RAW"))
         added_count = len(new_tasks)
         for t in new_tasks:
             dt_str = t["datetime"].strftime("%d.%m.%Y %H:%M")
@@ -1000,7 +1070,7 @@ def sync_google_sheets(
                                 "startRowIndex": 1,
                                 "endRowIndex": final_total_rows,
                                 "startColumnIndex": 0,
-                                "endColumnIndex": 8,
+                                "endColumnIndex": 9,
                             },
                             "sortSpecs": [{"dimensionIndex": 0, "sortOrder": "ASCENDING"}],
                         }
@@ -1059,7 +1129,7 @@ def get_current_stats(
     diff_val = safe_cell(summary_grid, 4, 2)  # D7
 
     # Student breakdown from Dashboard table (rows 11..35)
-    dash_table = call_with_retry(lambda: ws_dash.get_values("B11:K35"))
+    dash_table = call_with_retry(lambda: ws_dash.get_values(f"B11:K{ws_dash.row_count}"))
     student_stats = []
     for r in dash_table:
         if not r or not r[0] or r[0].upper() == "ИТОГО":
@@ -1085,9 +1155,11 @@ def get_current_stats(
         for r_idx, row in enumerate(vals):
             for c_idx, val in enumerate(row):
                 v_str = str(val).strip()
-                if v_str.startswith("#") and v_str.endswith("!"):
+                if re.match(r"^#(?:REF!|VALUE!|N/A|DIV/0!|NAME\?|NUM!|ERROR!|SPILL!)", v_str):
                     col_str = col_to_letter(c_idx + 1)
                     errors.append(f"Лист '{s.title}', ячейка {col_str}{r_idx+1}: {v_str}")
+
+    errors.extend(audit_accounting(sh, cfg))
 
     res_stats = {
         "year": year_val,
@@ -1240,6 +1312,9 @@ def main():
             updated=res.updated,
             log_path=log_file,
         )
+
+        if stats["errors"]:
+            raise ValueError("Проверка согласованности не пройдена: " + "; ".join(stats["errors"][:5]))
 
         elapsed = time.time() - start_time
         LOGGER.info(f"🏁 Синхронизация успешно завершена за {elapsed:.2f} сек.")

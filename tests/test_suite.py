@@ -481,7 +481,7 @@ def test_log_formula_self_healing():
                 pass
             break
 
-    ws_test = sync_module.call_with_retry(lambda: sh.add_worksheet(title=temp_title, rows=6, cols=8))
+    ws_test = sync_module.call_with_retry(lambda: sh.add_worksheet(title=temp_title, rows=6, cols=9))
     try:
         # Corrupted header, stray space in F2, and stray value in F5 (beyond total_rows=2)
         corrupted_data = [
@@ -492,6 +492,7 @@ def test_log_formula_self_healing():
         # Add a stray entry at F5 (far beyond the 2 data rows)
         sync_module.call_with_retry(lambda: ws_test.update_acell("F5", "stray_far_below"))
 
+        ws_test.update_acell("I2", 1800)
         repaired, cleared = sync_module.ensure_log_integrity(ws_test, sh, ws_test.id, 2)
         assert len(repaired) == 4, f"Expected 4 repaired headers, got {repaired}"
         assert "F2" in cleared, f"Expected F2 to be cleared, got {cleared}"
@@ -501,7 +502,7 @@ def test_log_formula_self_healing():
         assert all(str(f[0]).startswith("={") for f in hdr_forms if f)
 
         f2_val = sync_module.call_with_retry(lambda: ws_test.acell("F2", value_render_option="FORMULA")).value
-        assert f2_val in ("", None), f"F2 still has value: {f2_val}"
+        assert sync_module.parse_sheet_datetime(f2_val) == datetime(2026, 9, 1), f"F2 is not the generated date: {f2_val}"
 
         f5_val = sync_module.call_with_retry(lambda: ws_test.acell("F5", value_render_option="FORMULA")).value
         assert f5_val in ("", None), f"F5 still has value: {f5_val}"
