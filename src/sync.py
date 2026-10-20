@@ -128,60 +128,96 @@ SCOPES = [
 ]
 
 
-def get_google_sheets_client(credentials_path: Optional[str] = None) -> gspread.Client:
-    """
-    Authenticates and returns a gspread Client.
-    Checks explicit credentials path, user AppData/config, and refreshes expired tokens.
-    """
-    candidate_paths: List[Path] = []
+class ReauthorizationRequired(RuntimeError):
+    """Google requires explicit user consent again; retrying cannot fix this."""
+
+
+def get_google_sheets_client(
+    credentials_path: Optional[str] = None,
+    reauthorize: bool = False,
+) -> gspread.Client:
+    """Load one credential source, refresh eagerly, or explicitly reconnect."""
+    from google.auth.exceptions import RefreshError
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    default_dir = Path(os.environ.get("APPDATA", str(Path.home() / ".config"))) / "gspread"
+    candidates = [default_dir / "authorized_user.json",
+                  Path.home() / ".config" / "gspread" / "authorized_user.json"]
     if credentials_path:
-        candidate_paths.append(Path(credentials_path))
+        auth_file = Path(credentials_path).expanduser()
+        if not auth_file.is_file():
+            raise FileNotFoundError(f"Не найден файл доступа Google: {auth_file}")
+    else:
+        auth_file = next((p for p in candidates if p.is_file()), candidates[0])
 
-    # Standard gspread authorized user paths
-    appdata = os.environ.get("APPDATA", "")
-    if appdata:
-        candidate_paths.append(Path(appdata) / "gspread" / "authorized_user.json")
-    candidate_paths.append(Path.home() / ".config" / "gspread" / "authorized_user.json")
+    info = None
+    if auth_file.is_file():
+        with auth_file.open(encoding="utf-8") as f:
+            info = json.load(f)
 
-    auth_file = None
-    for p in candidate_paths:
-        if p.exists() and p.is_file():
-            auth_file = p
-            break
+    if info and info.get("type") == "service_account":
+        if reauthorize:
+            raise ValueError("Для service_account повторный вход OAuth не применяется.")
+        from google.oauth2.service_account import Credentials as ServiceAccountCredentials
+        creds = ServiceAccountCredentials.from_service_account_info(info, scopes=SCOPES)
+        creds.refresh(Request())
+        return gspread.authorize(creds)
 
-    if auth_file:
+    if reauthorize:
+        # Reuse this installation's client, even for a custom token path.
+        # Never delete a working token before consent succeeds.
+        client_file = auth_file.parent / "credentials.json"
+        if client_file.is_file():
+            with client_file.open(encoding="utf-8") as f:
+                client_config = json.load(f)
+        elif info and info.get("client_id") and info.get("client_secret"):
+            client_config = {"installed": {
+                "client_id": info["client_id"], "client_secret": info["client_secret"],
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "redirect_uris": ["http://localhost"],
+            }}
+        else:
+            raise FileNotFoundError(f"Для повторного входа нужен OAuth client: {client_file}")
+        flow = InstalledAppFlow.from_client_config(client_config, scopes=SCOPES)
+        creds = flow.run_local_server(port=0, timeout_seconds=180, prompt="consent", access_type="offline")
+        if not creds.refresh_token:
+            raise ReauthorizationRequired("Google не выдал refresh token. Повторите --reauthorize.")
+        _store_google_credentials(auth_file, creds)
+        return gspread.authorize(creds)
+
+    if info is None:
+        raise ReauthorizationRequired("Нет подключения Google. Выполните run_sync.bat --reauthorize.")
+    creds = Credentials.from_authorized_user_info(info, SCOPES)
+    # gspread stores tokens without expiry/access token. `expired` alone misses this.
+    if not creds.valid:
         try:
-            with open(auth_file, "r", encoding="utf-8") as f:
-                info = json.load(f)
+            creds.refresh(Request())
+        except RefreshError as exc:
+            if any("invalid_grant" in str(arg) for arg in exc.args):
+                raise ReauthorizationRequired(
+                    "Доступ Google истёк или отозван. Выполните run_sync.bat --reauthorize "
+                    "и войдите в аккаунт с таблицей."
+                ) from exc
+            raise
+        _store_google_credentials(auth_file, creds)
+    return gspread.authorize(creds)
 
-            # Check if service account or authorized user
-            if info.get("type") == "service_account":
-                from google.oauth2.service_account import Credentials as ServiceAccountCredentials
-                creds = ServiceAccountCredentials.from_service_account_info(info, scopes=SCOPES)
-            else:
-                creds = Credentials.from_authorized_user_info(info, SCOPES)
-                if creds.expired and creds.refresh_token:
-                    creds.refresh(Request())
-                    with open(auth_file, "w", encoding="utf-8") as f:
-                        f.write(creds.to_json())
 
-            return gspread.authorize(creds)
-        except Exception as e:
-            # Fall back to alternative discovery
-            pass
-
-    # Try importing from google-sheets skill helper if on local dev machine
+def _store_google_credentials(path: Path, creds) -> None:
+    """Replace the token atomically; failed consent leaves the previous file intact."""
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
     try:
-        sheets_manager_path = Path.home() / ".gemini" / "config" / "skills" / "google-sheets" / "scripts"
-        if sheets_manager_path.exists() and str(sheets_manager_path) not in sys.path:
-            sys.path.append(str(sheets_manager_path))
-        import sheets_manager
-        return sheets_manager.get_gc()
-    except Exception:
-        pass
-
-    # Default fallback to gspread interactive oauth
-    return gspread.oauth(scopes=SCOPES)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".google-token-", suffix=".tmp", delete=False) as f:
+            temp_path = Path(f.name)
+            f.write(creds.to_json())
+        temp_path.replace(path)
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
 
 
 def col_to_letter(col_idx: int) -> str:
@@ -1156,7 +1192,8 @@ def print_report(
 def main():
     parser = argparse.ArgumentParser(description="TickTick to Google Sheets Sync Engine")
     parser.add_argument("--config", "-c", type=str, default=None, help="Path to custom config.yaml")
-    parser.add_argument("--no-pause", action="store_true", help="Do not prompt for pause on exit")
+    parser.add_argument("--no-pause", "--non-interactive", action="store_true", help="Do not prompt for pause on exit")
+    parser.add_argument("--reauthorize", action="store_true", help="Reconnect Google in browser; do not sync")
     args = parser.parse_args()
 
     start_time = time.time()
@@ -1173,7 +1210,11 @@ def main():
         LOGGER.info(f"   База данных TickTick: {cfg.ticktick_db_path}")
 
         # 1. Load Google Sheets client
-        gc = get_google_sheets_client(cfg.credentials_path)
+        gc = get_google_sheets_client(cfg.credentials_path, reauthorize=args.reauthorize)
+        if args.reauthorize:
+            print("✅ Подключение Google восстановлено. Запустите run_sync.bat для синхронизации.")
+            LOGGER.info("Подключение Google восстановлено пользователем.")
+            return
         sh = call_with_retry(lambda: gc.open_by_key(cfg.spreadsheet_id))
         known_students, default_durations = get_known_students(sh, cfg)
 
@@ -1204,6 +1245,10 @@ def main():
         LOGGER.info(f"🏁 Синхронизация успешно завершена за {elapsed:.2f} сек.")
         LOGGER.info("=" * 68)
 
+    except ReauthorizationRequired as e:
+        LOGGER.error("Требуется повторный вход в Google: %s", e)
+        print(f"\n🔑 {e}", file=sys.stderr)
+        sys.exit(2)
     except Exception as e:
         LOGGER.exception(f"❌ Критическая ошибка при синхронизации: {e}")
         print(f"\n❌ Критическая ошибка при синхронизации: {e}", file=sys.stderr)
