@@ -12,6 +12,7 @@ import re
 import sqlite3
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import logging
 from logging.handlers import RotatingFileHandler
@@ -22,6 +23,30 @@ T = TypeVar("T")
 
 LOGGER = logging.getLogger("ticktick_sync")
 _logging_configured = False
+
+
+@contextmanager
+def run_lock():
+    """Share the Windows sync lock between the legacy launcher and the tray app."""
+    if sys.platform != "win32":
+        yield True
+        return
+    import msvcrt
+
+    lock_path = Path(os.environ["LOCALAPPDATA"]) / "TickTickSheetsSync" / "sync.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            yield False
+        else:
+            try:
+                yield True
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def setup_logging(
@@ -337,7 +362,9 @@ def normalize_student(title: str, known_students: Optional[List[str]] = None) ->
 
 def get_known_students(
     sh: Optional[gspread.Spreadsheet] = None,
-    config: Optional[AppConfig] = None
+    config: Optional[AppConfig] = None,
+    *,
+    strict: bool = False,
 ) -> Tuple[List[str], Dict[str, float]]:
     """Fetches known student names and default rates from Google Sheets 'Справочник' if available."""
     cfg = config or get_config()
@@ -363,7 +390,8 @@ def get_known_students(
         if names:
             return names, durations
     except Exception:
-        pass
+        if strict:
+            raise
     return cfg.known_students, cfg.default_durations
 
 
@@ -397,8 +425,7 @@ def get_ticktick_tasks(
         raise FileNotFoundError(f"Файл базы данных TickTick не найден: {db_path}")
 
     # Read-only URI connection with forward slashes
-    posix_db_path = Path(db_path).resolve().as_posix()
-    db_uri = f"file:{posix_db_path}?mode=ro"
+    db_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(db_uri, uri=True)
     cur = conn.cursor()
 
@@ -605,7 +632,10 @@ def sync_google_sheets(
     tasks: List[Dict[str, Any]],
     sh: Optional[gspread.Spreadsheet] = None,
     worksheet_name: Optional[str] = None,
-    config: Optional[AppConfig] = None
+    config: Optional[AppConfig] = None,
+    *,
+    preview: bool = False,
+    finish_recovery: bool = False,
 ) -> SyncResult:
     """
     Synchronizes tasks into Google Sheets worksheet with full two-way state reconciliation:
@@ -630,7 +660,7 @@ def sync_google_sheets(
             raise ValueError(f"Ученик отсутствует в справочнике: {task['student']}. Синхронизация остановлена до записи.")
         if not valid_number(task['duration']) or task['duration'] <= 0:
             raise ValueError(f"Неверная длительность задачи: {task['id']}")
-    if worksheet_name == cfg.log_worksheet:
+    if not preview and worksheet_name == cfg.log_worksheet:
         ensure_accounting_workbook(sh, cfg)
     ws_log = call_with_retry(lambda: sh.worksheet(worksheet_name))
 
@@ -642,7 +672,7 @@ def sync_google_sheets(
     current_grid_cols = grid_props.get("columnCount", 0)
 
     # Ensure at least 8 columns exist for Task ID
-    if current_grid_cols < 9:
+    if not preview and current_grid_cols < 9:
         needed_cols = 9 - current_grid_cols
         call_with_retry(lambda: sh.batch_update(
             {
@@ -665,7 +695,7 @@ def sync_google_sheets(
 
     repaired_formulas = []
     cleared_stray_cells = []
-    if worksheet_name == cfg.log_worksheet:
+    if not preview and worksheet_name == cfg.log_worksheet:
         repaired_formulas, cleared_stray_cells = ensure_log_integrity(
             ws_log, sh, sheet_id, len(all_values)
         )
@@ -676,11 +706,11 @@ def sync_google_sheets(
     header_updates = []
 
     # Ensure C1 is plain header 'Длительность (ч)'
-    if len(header) > 2 and header[2] != "Длительность (ч)":
+    if not preview and len(header) > 2 and header[2] != "Длительность (ч)":
         call_with_retry(lambda: ws_log.update_acell("C1", "Длительность (ч)"))
 
     # Ensure H1 is 'Task ID'
-    if len(header) < 8 or header[7] != "Task ID":
+    if not preview and (len(header) < 8 or header[7] != "Task ID"):
         call_with_retry(lambda: ws_log.update_acell("H1", "Task ID"))
         header_updates.append(
             {
@@ -811,6 +841,9 @@ def sync_google_sheets(
     new_tasks = [t for t in tasks if t["id"] not in existing_ids]
     new_tasks.sort(key=lambda x: x["datetime"])
 
+    if preview:
+        return SyncResult(len(new_tasks), new_tasks, sh, cancelled=to_delete, updated=to_update)
+
     # 1. Apply in-place updates first (row numbers are exact)
     if to_update:
         update_data = []
@@ -849,7 +882,8 @@ def sync_google_sheets(
             }
             for item in sorted_deletions
         ]
-        call_with_retry(lambda: sh.batch_update({"requests": delete_requests}))
+        # A lost response can mean the rows were already deleted. Reconcile by ID on the next run.
+        sh.batch_update({"requests": delete_requests})
         current_grid_rows -= len(to_delete)
         for item in to_delete:
             print(f"[ОТМЕНА] Удалено занятие: {item['student']} за {item['date']}")
@@ -903,7 +937,7 @@ def sync_google_sheets(
     final_total_rows = rows_after_deletions + len(new_tasks)
 
     # 4. Format & Sort if any changes were made
-    if to_update or to_delete or new_tasks or (worksheet_name == cfg.log_worksheet and (repaired_formulas or cleared_stray_cells)):
+    if finish_recovery or to_update or to_delete or new_tasks or (worksheet_name == cfg.log_worksheet and (repaired_formulas or cleared_stray_cells)):
         batch_requests = []
 
         if final_total_rows > 1:
@@ -1335,4 +1369,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with run_lock() as acquired:
+        if not acquired:
+            sys.exit("Синхронизация уже запущена.")
+        main()

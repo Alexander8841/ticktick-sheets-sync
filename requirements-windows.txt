@@ -1,0 +1,5 @@
+-r requirements.txt
+Pillow>=11
+pystray>=0.19
+pywin32>=308
+PyInstaller>=6.12
